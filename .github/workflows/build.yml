@@ -1,1 +1,113 @@
 
+name: Build Windows Setup.exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-installer:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK on cloud runner
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Inno Setup 6 on cloud runner
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+
+      - name: Publish self-contained PrivacyManager.exe (win-x64)
+        shell: pwsh
+        run: |
+          dotnet publish .\PrivacyManager.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o .\publish\win-x64
+          if (-not (Test-Path .\publish\win-x64\PrivacyManager.exe)) {
+            throw "Publish succeeded but PrivacyManager.exe was not found."
+          }
+
+      - name: Fetch optional Farsi.isl for Persian installer wizard (graceful fallback)
+        shell: pwsh
+        run: |
+          try {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/Farsi.isl" -OutFile ".\installer\Farsi.isl" -TimeoutSec 15
+            Write-Host "Downloaded Farsi.isl successfully."
+          } catch {
+            Write-Warning "Could not download Farsi.isl; installer will still compile with English wizard while the app itself remains bilingual (Persian RTL & English LTR)."
+          }
+
+      - name: Compile Setup.exe with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source } else { throw "ISCC.exe not found." }
+          }
+          & $iscc ".\installer\PrivacyManager.iss"
+          if (-not (Test-Path .\dist-installer\Setup.exe)) {
+            throw "Setup.exe was not generated."
+          }
+
+      - name: Verify installer binary & run silent install/uninstall smoke test
+        shell: pwsh
+        run: |
+          $setup = Get-Item .\dist-installer\Setup.exe
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash
+          Write-Host "Setup.exe size: $([math]::Round($setup.Length / 1MB, 2)) MB"
+          Write-Host "SHA256: $hash"
+          "$hash  Setup.exe" | Out-File -Encoding ascii .\dist-installer\Setup.exe.sha256
+
+          # Automated silent install + uninstall verification on clean Windows runner
+          $installDir = "$env:LOCALAPPDATA\Programs\Privacy Manager Test"
+          Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$installDir`"" -Wait -NoNewWindow
+          if (-not (Test-Path "$installDir\PrivacyManager.exe")) {
+            throw "Smoke test failed: PrivacyManager.exe was not installed."
+          }
+          Write-Host "Smoke test: silent install verified."
+
+          $uninstaller = "$installDir\unins000.exe"
+          if (Test-Path $uninstaller) {
+            Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -NoNewWindow
+            Start-Sleep -Seconds 2
+            if (Test-Path "$installDir\PrivacyManager.exe") {
+              Write-Warning "PrivacyManager.exe still exists after uninstall check."
+            } else {
+              Write-Host "Smoke test: silent uninstall verified."
+            }
+          }
+
+      - name: Upload downloadable Setup.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrivacyManager-Windows-x64-Setup
+          path: |
+            dist-installer/Setup.exe
+            dist-installer/Setup.exe.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-installer/Setup.exe
+            dist-installer/Setup.exe.sha256
